@@ -10,13 +10,6 @@ import (
 	"time"
 )
 
-// IndexMap maps common names to Dhan Security IDs for IDX_I (hardcoded for MVP)
-var IndexMap = map[string]string{
-	"NIFTY":     "13",
-	"BANKNIFTY": "25",
-	"FINNIFTY":  "27", // Verify ID
-}
-
 // IndexStep maps Index name to its Strike Price Step
 var IndexStep = map[string]float64{
 	"NIFTY":     50.0,
@@ -51,14 +44,14 @@ func (s *InstrumentResolver) ResolveSubscriptions(ctx context.Context) ([]model.
 	// 1. Prepare Index subscriptions to fetch LTP
 	var indexSubs []model.Subscription
 	for _, name := range s.cfg.InstrumentSettings.Indices {
-		id, ok := IndexMap[name]
+		inst, ok := s.scripLoader.FindIndexInstrument(name)
 		if !ok {
-			return nil, fmt.Errorf("unknown index: %s", name)
+			return nil, fmt.Errorf("unknown index token for: %s", name)
 		}
 		indexSubs = append(indexSubs, model.Subscription{
-			Symbol:   name,
-			Exchange: "IDX_I",
-			ID:       id,
+			Symbol:   inst.TradingSymbol,
+			Exchange: inst.Exchange,
+			ID:       inst.Token,
 			Level:    "L1",
 		})
 	}

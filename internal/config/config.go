@@ -12,6 +12,7 @@ type Config struct {
 	ClientID           string             `json:"client_id"`
 	MarketStartTime    string             `json:"market_start_time"` // "09:15"
 	MarketEndTime      string             `json:"market_end_time"`   // "15:30"
+	MasterScripURLs    []string           `json:"master_scrip_urls"`
 	InstrumentSettings InstrumentSettings `json:"instrument_settings"`
 }
 

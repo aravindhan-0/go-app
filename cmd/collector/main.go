@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"databot/internal/broker/dhan"
+	"databot/internal/broker/flattrade"
 	"databot/internal/config"
 	"databot/internal/model"
 	"databot/internal/service"
@@ -25,8 +25,8 @@ func main() {
 
 	// 2. Initialize Components
 	scripLoader := service.NewScripLoader(cfg)
-	dhanClient := dhan.NewDhanClient(cfg)
-	resolver := service.NewInstrumentResolver(dhanClient, cfg, scripLoader)
+	brokerClient := flattrade.NewFlattradeClient(cfg)
+	resolver := service.NewInstrumentResolver(brokerClient, cfg, scripLoader)
 
 	// Storage
 	repo, err := files.NewFileStorage("data")
@@ -60,7 +60,7 @@ func main() {
 		case <-sigChan:
 			log.Println("Shutdown signal received.")
 			if isConnected {
-				dhanClient.Close()
+				brokerClient.Close()
 			}
 			return
 
@@ -76,22 +76,22 @@ func main() {
 					log.Println("Market is OPEN. connecting...")
 
 					// Connect
-					if err := dhanClient.Connect(ctx); err != nil {
+					if err := brokerClient.Connect(ctx); err != nil {
 						log.Printf("Connection failed: %v", err)
 						continue
 					}
 
 					// Subscribe
 					log.Println("Subscribing...")
-					if err := dhanClient.Subscribe(subs); err != nil {
+					if err := brokerClient.Subscribe(subs); err != nil {
 						log.Printf("Subscription failed: %v", err)
-						dhanClient.Close()
+						brokerClient.Close()
 						continue
 					}
 
 					// Start Consumer
 					go func() {
-						stream := dhanClient.StreamRaw()
+						stream := brokerClient.StreamRaw()
 						// Buffer for batch writing?
 						// For now, write immediately or in small batches handled by OS/Buffer
 						// We can just loop and write.
@@ -111,7 +111,7 @@ func main() {
 			} else {
 				if isConnected {
 					log.Println("Market CLOSED. Disconnecting...")
-					dhanClient.Close()
+					brokerClient.Close()
 					isConnected = false
 				}
 			}

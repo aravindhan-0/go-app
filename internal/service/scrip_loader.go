@@ -4,56 +4,90 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
-	"databot/internal/config" // Added this import
+	"databot/internal/config"
 )
 
-const MasterScripURL = "https://images.dhan.co/api-data/api-scrip-master.csv"
+// Default URLs if config is empty
+var DefaultScripURLs = []string{
+	"https://flattrade.s3.ap-south-1.amazonaws.com/scripmaster/Nfo_Index_Derivatives.csv",
+	"https://flattrade.s3.ap-south-1.amazonaws.com/scripmaster/NSE_Equity.csv", // For Index Tokens
+}
+
+// ScripDetail holds essential instrument information
+type ScripDetail struct {
+	Exchange      string
+	Token         string
+	Symbol        string
+	TradingSymbol string
+	Expiry        string
+	Strike        float64
+	OptionType    string
+}
 
 type ScripLoader struct {
-	mu        sync.RWMutex
-	OptionMap map[string]string // Key: "Symbol|Expiry|Strike|Type" -> SecurityID
-	IsReady   bool
-	cfg       *config.Config // Added config field
+	mu          sync.RWMutex
+	OptionMap   map[string]string      // Key: "Symbol|Expiry|Strike|Type" -> Token
+	IndexTokens map[string]ScripDetail // Key: "NIFTY" -> ScripDetail
+	IsReady     bool
+	cfg         *config.Config
 }
 
 func NewScripLoader(cfg *config.Config) *ScripLoader {
 	return &ScripLoader{
-		OptionMap: make(map[string]string),
-		cfg:       cfg, // Initialize config
+		OptionMap:   make(map[string]string),
+		IndexTokens: make(map[string]ScripDetail),
+		cfg:         cfg,
 	}
 }
 
-// Load downloads and parses the CSV
+// Load downloads and parses the CSVs
 func (s *ScripLoader) Load() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Download
-	resp, err := http.Get(MasterScripURL)
-	if err != nil {
-		return fmt.Errorf("failed to download master scrip: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("bad status: %s", resp.Status)
+	urls := s.cfg.MasterScripURLs
+	if len(urls) == 0 {
+		urls = DefaultScripURLs
 	}
 
-	return s.parseCSV(resp.Body)
+	for _, u := range urls {
+		log.Printf("Downloading Master Scrip from: %s", u)
+		resp, err := http.Get(u)
+		if err != nil {
+			log.Printf("Failed to download scrip from %s: %v", u, err)
+			continue
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			log.Printf("Bad status for %s: %s", u, resp.Status)
+			continue
+		}
+
+		if err := s.parseCSV(resp.Body); err != nil {
+			log.Printf("Failed to parse CSV from %s: %v", u, err)
+			continue
+		}
+	}
+
+	s.IsReady = true
+	return nil
 }
 
 func (s *ScripLoader) parseCSV(r io.Reader) error {
-	// Create Debug File
+	// Create Debug File (append mode for multiple files)
 	if err := os.MkdirAll("data", 0755); err != nil {
 		return err
 	}
-	f, err := os.Create("data/debug_scrip_filtered.csv")
+	f, err := os.OpenFile("data/debug_scrip_filtered.csv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return fmt.Errorf("failed to create debug file: %w", err)
 	}
@@ -62,12 +96,6 @@ func (s *ScripLoader) parseCSV(r io.Reader) error {
 	csvWriter := csv.NewWriter(f)
 	defer csvWriter.Flush()
 
-	// Write Header to debug file
-	// Assuming standard columns for debug visibility, or just write what we parse
-	// Let's write the raw record structure or specific fields.
-	// Writing raw record is easiest if we had it, but reader.Read() gives []string.
-	// We'll write the filtered raw records.
-
 	reader := csv.NewReader(r)
 
 	// Read Header
@@ -75,8 +103,23 @@ func (s *ScripLoader) parseCSV(r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	// Write Header to debug
+
 	csvWriter.Write(header)
+	log.Printf("Parsing CSV Headers: %v", header)
+
+	// Map columns
+	colMap := make(map[string]int)
+	for i, h := range header {
+		colMap[strings.ToLower(strings.TrimSpace(h))] = i
+	}
+
+	// Helper to get col value
+	getVal := func(record []string, key string) string {
+		if idx, ok := colMap[key]; ok && idx < len(record) {
+			return strings.TrimSpace(record[idx])
+		}
+		return ""
+	}
 
 	for {
 		record, err := reader.Read()
@@ -84,50 +127,93 @@ func (s *ScripLoader) parseCSV(r io.Reader) error {
 			break
 		}
 		if err != nil {
-			continue // specific line error
-		}
-
-		// Check basic length
-		if len(record) < 8 {
 			continue
 		}
 
-		// Filter for NSE_FNO
-		exchange := record[0]
-		if exchange != "NSE_FNO" {
+		// Identify fields (try common Noren variations)
+		// Exch, Token, Symbol (Underlying), TradingSymbol, Expiry, Strike, OptionType
+		exch := getVal(record, "exch")
+		if exch == "" {
+			exch = getVal(record, "exchange")
+		}
+		token := getVal(record, "token")
+		symbol := getVal(record, "symbol") // Underlying e.g. NIFTY
+		tradingSymbol := getVal(record, "tsym")
+		if tradingSymbol == "" {
+			tradingSymbol = getVal(record, "tradingsymbol")
+		}
+
+		expiry := getVal(record, "expiry") // e.g., 25-JAN-2024
+		strikeStr := getVal(record, "strike")
+		if strikeStr == "" {
+			strikeStr = getVal(record, "strikeprice")
+		}
+		optType := getVal(record, "optt") // CE/PE
+		if optType == "" {
+			optType = getVal(record, "optiontype")
+		}
+
+		// Filter
+		// Relaxed filter for Index finding
+		isConfigured := s.isConfiguredSymbol(symbol) || s.isConfiguredSymbol(tradingSymbol)
+
+		// Debug logging for NIFTY to help troubleshoot
+		if strings.Contains(strings.ToUpper(symbol), "NIFTY") || strings.Contains(strings.ToUpper(tradingSymbol), "NIFTY") {
+			if exch == "NSE" {
+				log.Printf("DEBUG: Found NIFTY Candidate: Exch=%s Token=%s Sym=%s TSym=%s", exch, token, symbol, tradingSymbol)
+			}
+		}
+
+		if !isConfigured {
 			continue
 		}
 
-		symbol := record[2] // e.g. NIFTY
-
-		// Filter by Configured Indices (Optimized Loading & Debugging)
-		if !s.isConfiguredSymbol(symbol) {
-			continue
-		}
-
-		// Write to Debug File
 		csvWriter.Write(record)
 
-		id := record[1]
-		expiryStr := record[5] // e.g. "2024-01-25 14:30:00"
-		strikeStr := record[6]
-		optType := record[7] // CE or PE
+		// 1. Store Index Token (e.g. NIFTY index itself)
+		// Usually Exch=NSE, Symbol=NIFTY, and it's an Index
+		if exch == "NSE" && (optType == "XX" || optType == "") {
+			// Heuristic: If Symbol contains "NIFTY", map it!
+			// Iterate over configured indices to match
+			for _, idx := range s.cfg.InstrumentSettings.Indices {
+				// Check for "Nifty 50", "NIFTY", etc.
+				if strings.EqualFold(symbol, idx) || strings.EqualFold(tradingSymbol, idx) ||
+					(idx == "NIFTY" && strings.Contains(strings.ToUpper(symbol), "NIFTY 50")) ||
+					(idx == "NIFTY" && strings.Contains(strings.ToUpper(tradingSymbol), "NIFTY 50")) {
 
-		strikeVal, _ := strconv.ParseFloat(strikeStr, 64)
-		formattedStrike := fmt.Sprintf("%.2f", strikeVal)
+					s.IndexTokens[idx] = ScripDetail{
+						Exchange:      exch,
+						Token:         token,
+						Symbol:        symbol,
+						TradingSymbol: tradingSymbol,
+					}
+					log.Printf("Mapped Index %s -> %s (Match: Sym=%s, TSym=%s)", idx, token, symbol, tradingSymbol)
+				}
+			}
+		}
 
-		key := fmt.Sprintf("%s|%s|%s|%s", symbol, formattedStrike, optType, parseExpiryDate(expiryStr))
+		// 2. Store Option Token
+		if exch == "NFO" {
+			strikeVal, _ := strconv.ParseFloat(strikeStr, 64)
+			formattedStrike := fmt.Sprintf("%.2f", strikeVal)
+			cleanExpiry := parseExpiryDate(expiry)
 
-		s.OptionMap[key] = id
+			// Key: NIFTY|21500.00|CE|2024-01-25
+			key := fmt.Sprintf("%s|%s|%s|%s", symbol, formattedStrike, optType, cleanExpiry)
+			s.OptionMap[key] = token
+		}
 	}
 
-	s.IsReady = true
 	return nil
 }
 
 func (s *ScripLoader) isConfiguredSymbol(sym string) bool {
 	for _, idx := range s.cfg.InstrumentSettings.Indices {
-		if idx == sym {
+		if strings.EqualFold(idx, sym) {
+			return true
+		}
+		// Special case for Nifty 50 vs NIFTY
+		if idx == "NIFTY" && strings.Contains(strings.ToUpper(sym), "NIFTY 50") {
 			return true
 		}
 	}
@@ -135,7 +221,16 @@ func (s *ScripLoader) isConfiguredSymbol(sym string) bool {
 }
 
 func parseExpiryDate(ts string) string {
-	// "2024-01-25 14:30:00" -> "2024-01-25"
+	// Try parsing "02-JAN-2024" to "2024-01-02"
+	// Or "2024-01-25 14:30:00"
+
+	// Format 1: DD-MMM-YYYY (Common Noren)
+	t, err := time.Parse("02-Jan-2006", ts)
+	if err == nil {
+		return t.Format("2006-01-02")
+	}
+
+	// Format 2: YYYY-MM-DD
 	parts := strings.Split(ts, " ")
 	if len(parts) > 0 {
 		return parts[0]
@@ -143,12 +238,22 @@ func parseExpiryDate(ts string) string {
 	return ts
 }
 
-// FindOptionID returns the SecurityID for a given option parameters
+// FindOptionID returns the SecurityID (Token)
 func (s *ScripLoader) FindOptionID(symbol string, strike float64, optType string, expiry string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	// Ensure strike matches format
 	key := fmt.Sprintf("%s|%.2f|%s|%s", symbol, strike, optType, expiry)
 	id, ok := s.OptionMap[key]
 	return id, ok
+}
+
+// FindIndexInstrument returns the ScripInstrument for an Index (e.g. NIFTY)
+func (s *ScripLoader) FindIndexInstrument(symbol string) (ScripDetail, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	instrument, ok := s.IndexTokens[symbol]
+	return instrument, ok
 }
